@@ -8,17 +8,55 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'SemVer version (without leading v). Run on a branch: dry-run, no Release. Run on a v* tag (as the ci workflow does on main): the version is the tag, and the release is published.'
-        required: true
+        description: 'SemVer version (without leading v), for a dry-run on a branch: no Release. Ignored on a v* tag (as the ci workflow runs it on main): the version is the tag, and the release is published.'
+        required: false
         default: '0.0.0-dryrun'
 
 permissions:
   contents: write
 
 jobs:
+  # The version, written once for the whole workflow: the tag on a v* tag
+  # ref, the dispatch input elsewhere. Every build and pack gets the same
+  # MSBuild properties, and every check compares with the same values.
+  version:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      value: ${{ steps.ver.outputs.value }}
+      fileVersion: ${{ steps.ver.outputs.fileVersion }}
+      props: ${{ steps.ver.outputs.props }}
+    steps:
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            v="${GITHUB_REF#refs/tags/v}"
+          else
+            v="${INPUT_VERSION:-0.0.0-dryrun}"
+          fi
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$v' is not a SemVer version"
+            exit 1
+          fi
+          fv="${v%%-*}.0"
+          {
+            echo "value=$v"
+            echo "fileVersion=$fv"
+            echo "props=-p:Version=$v -p:FileVersion=$fv -p:InformationalVersion=$v -p:IncludeSourceRevisionInInformationalVersion=false"
+          } | tee -a "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.rid }})
+    needs: version
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.value }}
+      FILE_VERSION: ${{ needs.version.outputs.fileVersion }}
+      VERSION_PROPS: ${{ needs.version.outputs.props }}
     strategy:
       fail-fast: false
       matrix:
@@ -39,16 +77,6 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Resolve version
-        id: ver
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "value=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Publish
         shell: bash
         run: |
@@ -56,13 +84,40 @@ jobs:
             -c Release \
             -r ${{ matrix.rid }} \
             --self-contained true \
-            -p:Version=${{ steps.ver.outputs.value }} \
-            -p:InformationalVersion=${{ steps.ver.outputs.value }} \
-            -p:IncludeSourceRevisionInInformationalVersion=false \
+            $VERSION_PROPS \
             -p:PublishSingleFile=true \
             -p:PublishTrimmed=false \
             -p:DebugType=embedded \
             -o out/${{ matrix.rid }}
+
+      # The binary shipped carries the release version, or nothing is
+      # published: the release and nuget.org jobs need this job.
+      - name: The published binary carries the version
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="out/${{ matrix.rid }}/SvdGenerator${{ matrix.ext }}"
+          got="$("$BIN" --version | tr -d '\r')"
+          if [ "$got" != "SvdGenerator $VERSION" ]; then
+            echo "::error::$BIN --version says '$got', expected 'SvdGenerator $VERSION'"
+            exit 1
+          fi
+          echo "$BIN --version: $got"
+
+      # Windows only: a single-file executable has version resources only
+      # in its Windows (PE) form; the Linux and macOS ones are checked by
+      # --version above.
+      - name: The Windows executable carries the version in its resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "out/${{ matrix.rid }}/SvdGenerator${{ matrix.ext }}"
+          $v = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $bin))
+          "FileVersion $($v.FileVersion), ProductVersion $($v.ProductVersion)"
+          if ($v.FileVersion -ne $env:FILE_VERSION -or $v.ProductVersion -ne $env:VERSION) {
+            "::error::expected FileVersion $env:FILE_VERSION and ProductVersion $env:VERSION"
+            exit 1
+          }
 
       - name: Smoke-test the published binary
         shell: bash
@@ -90,7 +145,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "out/${{ matrix.rid }}/SvdGenerator${{ matrix.ext }}" \
-             "dist/SvdGenerator-${{ steps.ver.outputs.value }}-${{ matrix.rid }}${{ matrix.ext }}"
+             "dist/SvdGenerator-$VERSION-${{ matrix.rid }}${{ matrix.ext }}"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -100,7 +155,11 @@ jobs:
 
   pack:
     name: pack the dotnet tool
+    needs: version
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.value }}
+      VERSION_PROPS: ${{ needs.version.outputs.props }}
     steps:
       - uses: actions/checkout@v7
 
@@ -108,23 +167,24 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Resolve version
-        id: ver
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "value=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Pack
         run: |
           dotnet pack SvdGenerator.csproj \
             -c Release \
-            -p:Version=${{ steps.ver.outputs.value }} \
-            -p:InformationalVersion=${{ steps.ver.outputs.value }} \
-            -p:IncludeSourceRevisionInInformationalVersion=false \
+            $VERSION_PROPS \
             -o dist
+
+      # The package shipped carries the release version, or nothing is
+      # published: the release and nuget.org jobs need this job.
+      - name: The package carries the version
+        run: |
+          set -euo pipefail
+          nupkg="dist/SvdGenerator.$VERSION.nupkg"
+          if [ ! -f "$nupkg" ] || [ "$(ls dist/*.nupkg | wc -l)" != 1 ]; then
+            echo "::error::expected $nupkg alone in dist, found: $(ls dist)"
+            exit 1
+          fi
+          unzip -p "$nupkg" SvdGenerator.nuspec | grep -F "<version>$VERSION</version>"
 
       - name: Install the package as a tool and run it
         # The package must install and start from a clean tool directory,
@@ -132,8 +192,13 @@ jobs:
         run: |
           set -euo pipefail
           dotnet tool install SvdGenerator \
-            --tool-path tool --add-source dist --version ${{ steps.ver.outputs.value }}
-          tool/svdgenerator --version
+            --tool-path tool --add-source dist --version "$VERSION"
+          got="$(tool/svdgenerator --version)"
+          if [ "$got" != "SvdGenerator $VERSION" ]; then
+            echo "::error::the installed tool says '$got', expected 'SvdGenerator $VERSION'"
+            exit 1
+          fi
+          echo "Installed tool --version: $got"
           mkdir -p tool_out
           tool/svdgenerator tests/cpp/fixture.svd tool_out
           test -f tool_out/ctl.hpp
@@ -168,18 +233,15 @@ jobs:
   # against the policy registered there for this repository and this
   # workflow file, and gives back a key that lives one hour.
   #
-  # A job of its own, that only needs the package: the tool is one
-  # platform-independent package, built and tried by the pack job, and has
-  # nothing to wait for from the binaries. A macOS runner that takes ten
-  # minutes to come does not hold the publication, and a binary that fails
-  # does not cancel it.
+  # Only once the GitHub Release is made, so with every binary and the
+  # package checked: a version pushed to nuget.org cannot be replaced nor
+  # removed, only unlisted, and must not exist without its release.
   #
   # Runs on a tag, when the repository has a NUGET_USER variable (the
-  # nuget.org profile name the policy belongs to). A version pushed to
-  # nuget.org cannot be replaced nor removed, only unlisted.
+  # nuget.org profile name the policy belongs to).
   nuget:
     name: publish to nuget.org
-    needs: pack
+    needs: release
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') && vars.NUGET_USER != ''
     permissions:

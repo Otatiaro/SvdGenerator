@@ -595,11 +595,17 @@ The release workflow, run on a SemVer tag, publishes self-contained
 package to a GitHub Release. A tag pushed by the ci workflow starts no
 workflow by itself (GitHub does not start workflows from `GITHUB_TOKEN`
 events), so the ci workflow starts it with a `workflow_dispatch` on the
-tag; a SemVer tag pushed by hand starts it directly.
+tag; a SemVer tag pushed by hand starts it directly. Run again on the
+same commit, the ci workflow starts the release again if no run of it
+succeeded for that tag and none is running.
 
-The same workflow pushes the tool package to nuget.org, in a job of its
-own that only waits for the package: the tool is one platform-independent
-package and has nothing to wait for from the binaries. It publishes by
+The release workflow takes the version from the tag and checks it, before
+publishing anything, in every executable (`--version`; on Windows also
+FileVersion and ProductVersion) and in the package (its version, and the
+installed tool's `--version`).
+
+Once the GitHub Release is made, the same workflow pushes the tool
+package to nuget.org. It publishes by
 [trusted publishing](https://learn.microsoft.com/nuget/nuget-org/trusted-publishing):
 no API key is stored, nuget.org gives one that lives an hour to a run it
 recognises. It takes two things, once:

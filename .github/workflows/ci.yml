@@ -22,6 +22,7 @@ jobs:
       semver: ${{ steps.gv.outputs.semver }}
       majorMinorPatch: ${{ steps.gv.outputs.majorMinorPatch }}
       informationalVersion: ${{ steps.gv.outputs.informationalVersion }}
+      props: ${{ steps.gv.outputs.props }}   # the MSBuild version properties, written once
     steps:
       - uses: actions/checkout@v7
         with:
@@ -52,10 +53,14 @@ jobs:
               git -c user.name=ci -c user.email=ci@noreply.invalid tag -a "$tag" -m "$tag" "$head"
             fi
           fi
+          semver="$(gv SemVer)"
+          mmp="$(gv MajorMinorPatch)"
+          info="$(gv InformationalVersion)"
           {
-            echo "semver=$(gv SemVer)"
-            echo "majorMinorPatch=$(gv MajorMinorPatch)"
-            echo "informationalVersion=$(gv InformationalVersion)"
+            echo "semver=$semver"
+            echo "majorMinorPatch=$mmp"
+            echo "informationalVersion=$info"
+            echo "props=-p:Version=$semver -p:FileVersion=$mmp.0 -p:InformationalVersion=$info -p:IncludeSourceRevisionInInformationalVersion=false"
           } | tee -a "$GITHUB_OUTPUT"
 
   build:
@@ -65,6 +70,7 @@ jobs:
       SEMVER: ${{ needs.version.outputs.semver }}
       MMP: ${{ needs.version.outputs.majorMinorPatch }}
       INFO: ${{ needs.version.outputs.informationalVersion }}
+      VERSION_PROPS: ${{ needs.version.outputs.props }}
     steps:
       - uses: actions/checkout@v7
 
@@ -76,10 +82,7 @@ jobs:
         run: dotnet restore SvdGenerator.sln
 
       - name: Build
-        run: >-
-          dotnet build SvdGenerator.sln -c Release --no-restore
-          -p:Version="$SEMVER" -p:FileVersion="$MMP.0" -p:InformationalVersion="$INFO"
-          -p:IncludeSourceRevisionInInformationalVersion=false
+        run: dotnet build SvdGenerator.sln -c Release --no-restore $VERSION_PROPS
 
       - name: Format check
         run: dotnet format SvdGenerator.sln --verify-no-changes --no-restore
@@ -90,15 +93,13 @@ jobs:
       - name: The executable and the package carry the GitVersion version
         run: |
           set -euo pipefail
-          props=(-c Release -p:Version="$SEMVER" -p:FileVersion="$MMP.0"
-                 -p:InformationalVersion="$INFO" -p:IncludeSourceRevisionInInformationalVersion=false)
-          dotnet publish SvdGenerator.csproj "${props[@]}" -o version_out
+          dotnet publish SvdGenerator.csproj -c Release $VERSION_PROPS -o version_out
           test "$(version_out/SvdGenerator --version)" = "SvdGenerator $INFO"
           pwsh -NoProfile -Command '
             $v = [Diagnostics.FileVersionInfo]::GetVersionInfo("version_out/SvdGenerator.dll")
             "FileVersion $($v.FileVersion), ProductVersion $($v.ProductVersion)"
             if ($v.FileVersion -ne "$env:MMP.0" -or $v.ProductVersion -ne $env:INFO) { exit 1 }'
-          dotnet pack SvdGenerator.csproj "${props[@]}" -o version_pkg
+          dotnet pack SvdGenerator.csproj -c Release $VERSION_PROPS -o version_pkg
           nupkg="version_pkg/SvdGenerator.$SEMVER.nupkg"
           test -f "$nupkg"
           unzip -p "$nupkg" SvdGenerator.nuspec | grep -F "<version>$SEMVER</version>"
@@ -235,6 +236,8 @@ jobs:
   # pushed with GITHUB_TOKEN starts no workflow by itself; a workflow_dispatch
   # does. The release then runs from release.yml on the tag ref, as when a tag
   # is pushed by hand. The only job allowed to write to the repository.
+  # Run again on the same commit (after a failed or cancelled release), it
+  # starts the release again unless one succeeded or is still running.
   tag:
     needs: [version, build, cpp, cmake, smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -257,12 +260,25 @@ jobs:
           if [ -z "$remote_commit" ]; then
             git -c user.name=ci -c user.email=ci@noreply.invalid tag -a "$tag" -m "$tag" "$head"
             git push origin "refs/tags/$tag"   # no --force: a tag that appears meanwhile makes the push fail
-            gh workflow run release.yml --ref "$tag" -f version="$SEMVER"
-            echo "Release of $tag started"
-          elif [ "$remote_commit" = "$head" ]; then
-            echo "Tag $tag already on this commit: nothing to do (the release was started when it was pushed;"
-            echo "to start it again: gh workflow run release.yml --ref $tag -f version=$SEMVER)"
-          else
+          elif [ "$remote_commit" != "$head" ]; then
             echo "::error::Tag $tag already exists on $remote_commit, not on $head (concurrent run)"
             exit 1
+          else
+            # Tag already on this commit: a run of this job again. The runs
+            # of release.yml for this tag and this commit say what is left.
+            runs="$(gh run list --workflow release.yml --branch "$tag" --commit "$head" \
+                      --json status,conclusion,url)"
+            succeeded="$(jq -r '[.[] | select(.conclusion == "success")][0].url // empty' <<<"$runs")"
+            running="$(jq -r '[.[] | select(.status != "completed")][0].url // empty' <<<"$runs")"
+            if [ -n "$succeeded" ]; then
+              echo "Tag $tag already on this commit and released by $succeeded: nothing to do"
+              exit 0
+            fi
+            if [ -n "$running" ]; then
+              echo "Tag $tag already on this commit and its release is running ($running): nothing started"
+              exit 0
+            fi
+            echo "Tag $tag already on this commit, no successful release for it: starting it again"
           fi
+          gh workflow run release.yml --ref "$tag"
+          echo "Release of $tag started: workflow release.yml on ref $tag"
