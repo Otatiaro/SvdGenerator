@@ -231,19 +231,24 @@ jobs:
           exit "$fail"
 
   # On main only, once every job has succeeded: push the tag v<MajorMinorPatch>
-  # on the commit built. The only job allowed to write to the repository.
+  # on the commit built, then start the release workflow on that tag. A tag
+  # pushed with GITHUB_TOKEN starts no workflow by itself; a workflow_dispatch
+  # does. The release then runs from release.yml on the tag ref, as when a tag
+  # is pushed by hand. The only job allowed to write to the repository.
   tag:
     needs: [version, build, cpp, cmake, smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write   # push the tag
+      actions: write    # start release.yml on the tag
     env:
       SEMVER: ${{ needs.version.outputs.semver }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Push tag v<version>
+      - name: Push tag v<version> and start the release
         run: |
           set -euo pipefail
           tag="v$SEMVER"
@@ -252,8 +257,11 @@ jobs:
           if [ -z "$remote_commit" ]; then
             git -c user.name=ci -c user.email=ci@noreply.invalid tag -a "$tag" -m "$tag" "$head"
             git push origin "refs/tags/$tag"   # no --force: a tag that appears meanwhile makes the push fail
+            gh workflow run release.yml --ref "$tag" -f version="$SEMVER"
+            echo "Release of $tag started"
           elif [ "$remote_commit" = "$head" ]; then
-            echo "Tag $tag already on this commit: nothing to do"
+            echo "Tag $tag already on this commit: nothing to do (the release was started when it was pushed;"
+            echo "to start it again: gh workflow run release.yml --ref $tag -f version=$SEMVER)"
           else
             echo "::error::Tag $tag already exists on $remote_commit, not on $head (concurrent run)"
             exit 1

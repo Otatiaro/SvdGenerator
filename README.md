@@ -585,12 +585,17 @@ dotnet gitversion --telemetry-opt-out --output json --show-variable SemVer
 The ci workflow passes it to the build (`Version`, `FileVersion`,
 `InformationalVersion`) and checks it in the executable and in the
 package. On `main`, once every job has succeeded, it pushes the tag
-`v<major>.<minor>.<patch>` on the commit built; on any other branch the
-version is computed and nothing is tagged.
+`v<major>.<minor>.<patch>` on the commit built and starts the release
+workflow on that tag; on any other branch the version is computed and
+nothing is tagged. **Every merge to `main` is therefore a release**,
+published to nuget.org.
 
-A SemVer tag starts the release workflow, which publishes self-contained
+The release workflow, run on a SemVer tag, publishes self-contained
 `win-x64`, `linux-x64`, and `osx-arm64` binaries and the .NET tool
-package to a GitHub Release.
+package to a GitHub Release. A tag pushed by the ci workflow starts no
+workflow by itself (GitHub does not start workflows from `GITHUB_TOKEN`
+events), so the ci workflow starts it with a `workflow_dispatch` on the
+tag; a SemVer tag pushed by hand starts it directly.
 
 The same workflow pushes the tool package to nuget.org, in a job of its
 own that only waits for the package: the tool is one platform-independent

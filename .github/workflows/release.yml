@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'SemVer version (without leading v) for a manual dry-run; no Release will be created.'
+        description: 'SemVer version (without leading v). Run on a branch: dry-run, no Release. Run on a v* tag (as the ci workflow does on main): the version is the tag, and the release is published.'
         required: true
         default: '0.0.0-dryrun'
 
@@ -58,6 +58,7 @@ jobs:
             --self-contained true \
             -p:Version=${{ steps.ver.outputs.value }} \
             -p:InformationalVersion=${{ steps.ver.outputs.value }} \
+            -p:IncludeSourceRevisionInInformationalVersion=false \
             -p:PublishSingleFile=true \
             -p:PublishTrimmed=false \
             -p:DebugType=embedded \
@@ -122,6 +123,7 @@ jobs:
             -c Release \
             -p:Version=${{ steps.ver.outputs.value }} \
             -p:InformationalVersion=${{ steps.ver.outputs.value }} \
+            -p:IncludeSourceRevisionInInformationalVersion=false \
             -o dist
 
       - name: Install the package as a tool and run it
