@@ -587,8 +587,19 @@ The ci workflow passes it to the build (`Version`, `FileVersion`,
 package. On `main`, once every job has succeeded, it pushes the tag
 `v<major>.<minor>.<patch>` on the commit built and starts the release
 workflow on that tag; on any other branch the version is computed and
-nothing is tagged. **Every merge to `main` is therefore a release**,
-published to nuget.org.
+nothing is tagged.
+
+**A merge to `main` is a release, published to nuget.org, when it changes
+the tool shipped**: a `.cs` file outside `tests/`, `SvdGenerator.csproj`,
+`SvdGenerator.sln`, `Support/` (embedded in the executable), the `.xsd`,
+`.config/` (the GitVersion pin) or `GitVersion.yml`. A Dependabot update
+of a package of `SvdGenerator.csproj` is therefore released. A merge that
+changes nothing else (workflows, `tests/` including their packages,
+README, examples, Dependabot updates of GitHub Actions) starts no ci run
+on `main`: no tag, no release. Such a change ships with the next merge
+that changes the tool; this goes for a fix of `release.yml`, and for the
+README, which the package carries. Every pull request is checked,
+whatever it changes.
 
 The release workflow, run on a SemVer tag, publishes self-contained
 `win-x64`, `linux-x64`, and `osx-arm64` binaries and the .NET tool

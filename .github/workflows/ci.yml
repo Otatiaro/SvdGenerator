@@ -1,8 +1,22 @@
 name: ci
 
 on:
+  # A push to main runs (and so tags and releases) only when it changes the
+  # tool shipped: its code, its project, the files it embeds, its version.
+  # Workflows, tests, README and examples alone start nothing on main; they
+  # ship with the next merge that changes the tool. Every pull request is
+  # checked, whatever it changes.
   push:
     branches: [main]
+    paths:
+      - '**/*.cs'
+      - '!tests/**'
+      - 'SvdGenerator.csproj'
+      - 'SvdGenerator.sln'
+      - 'Support/**'          # embedded in the executable
+      - '*.xsd'
+      - '.config/**'          # GitVersion pin
+      - 'GitVersion.yml'
   pull_request:
 
 permissions:
