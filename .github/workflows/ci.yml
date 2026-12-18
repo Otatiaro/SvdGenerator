@@ -5,9 +5,66 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: '1'   # GitVersion telemetry off (with --telemetry-opt-out on every call)
+
 jobs:
-  build:
+  # The version, computed by GitVersion (pinned in .config/dotnet-tools.json,
+  # started by GitVersion.yml). On main the commit is tagged v<MajorMinorPatch>
+  # locally first, so the version is the stable one; the tag job pushes that
+  # tag once every other job has succeeded. Elsewhere: computed, no tag.
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      semver: ${{ steps.gv.outputs.semver }}
+      majorMinorPatch: ${{ steps.gv.outputs.majorMinorPatch }}
+      informationalVersion: ${{ steps.gv.outputs.informationalVersion }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # GitVersion reads the history and the tags
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Version = GitVersion (local tag on main)
+        id: gv
+        run: |
+          set -euo pipefail
+          dotnet tool restore
+          gv() { dotnet gitversion --telemetry-opt-out --output json --show-variable "$1"; }
+          if [ "${GITHUB_EVENT_NAME}" = push ] && [ "${GITHUB_REF}" = refs/heads/main ]; then
+            tag="v$(gv MajorMinorPatch)"
+            head="$(git rev-parse HEAD)"
+            local_commit="$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)"
+            remote_commit="$(git ls-remote origin "refs/tags/$tag^{}" "refs/tags/$tag" | cut -f1 | tail -n 1)"
+            for other in "$local_commit" "$remote_commit"; do
+              if [ -n "$other" ] && [ "$other" != "$head" ]; then
+                echo "::error::Tag $tag already exists on $other, not on $head"
+                exit 1
+              fi
+            done
+            if [ -z "$local_commit" ]; then
+              git -c user.name=ci -c user.email=ci@noreply.invalid tag -a "$tag" -m "$tag" "$head"
+            fi
+          fi
+          {
+            echo "semver=$(gv SemVer)"
+            echo "majorMinorPatch=$(gv MajorMinorPatch)"
+            echo "informationalVersion=$(gv InformationalVersion)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      SEMVER: ${{ needs.version.outputs.semver }}
+      MMP: ${{ needs.version.outputs.majorMinorPatch }}
+      INFO: ${{ needs.version.outputs.informationalVersion }}
     steps:
       - uses: actions/checkout@v7
 
@@ -19,13 +76,33 @@ jobs:
         run: dotnet restore SvdGenerator.sln
 
       - name: Build
-        run: dotnet build SvdGenerator.sln -c Release --no-restore
+        run: >-
+          dotnet build SvdGenerator.sln -c Release --no-restore
+          -p:Version="$SEMVER" -p:FileVersion="$MMP.0" -p:InformationalVersion="$INFO"
+          -p:IncludeSourceRevisionInInformationalVersion=false
 
       - name: Format check
         run: dotnet format SvdGenerator.sln --verify-no-changes --no-restore
 
       - name: Unit tests
         run: dotnet test SvdGenerator.sln -c Release --no-build
+
+      - name: The executable and the package carry the GitVersion version
+        run: |
+          set -euo pipefail
+          props=(-c Release -p:Version="$SEMVER" -p:FileVersion="$MMP.0"
+                 -p:InformationalVersion="$INFO" -p:IncludeSourceRevisionInInformationalVersion=false)
+          dotnet publish SvdGenerator.csproj "${props[@]}" -o version_out
+          test "$(version_out/SvdGenerator --version)" = "SvdGenerator $INFO"
+          pwsh -NoProfile -Command '
+            $v = [Diagnostics.FileVersionInfo]::GetVersionInfo("version_out/SvdGenerator.dll")
+            "FileVersion $($v.FileVersion), ProductVersion $($v.ProductVersion)"
+            if ($v.FileVersion -ne "$env:MMP.0" -or $v.ProductVersion -ne $env:INFO) { exit 1 }'
+          dotnet pack SvdGenerator.csproj "${props[@]}" -o version_pkg
+          nupkg="version_pkg/SvdGenerator.$SEMVER.nupkg"
+          test -f "$nupkg"
+          unzip -p "$nupkg" SvdGenerator.nuspec | grep -F "<version>$SEMVER</version>"
+          echo "Version $SEMVER ($INFO) read in the executable and in $nupkg"
 
   cpp:
     name: C++ tests on the fixture
@@ -152,3 +229,32 @@ jobs:
             echo "::endgroup::"
           done
           exit "$fail"
+
+  # On main only, once every job has succeeded: push the tag v<MajorMinorPatch>
+  # on the commit built. The only job allowed to write to the repository.
+  tag:
+    needs: [version, build, cpp, cmake, smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # push the tag
+    env:
+      SEMVER: ${{ needs.version.outputs.semver }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Push tag v<version>
+        run: |
+          set -euo pipefail
+          tag="v$SEMVER"
+          head="$(git rev-parse HEAD)"
+          remote_commit="$(git ls-remote origin "refs/tags/$tag^{}" "refs/tags/$tag" | cut -f1 | tail -n 1)"
+          if [ -z "$remote_commit" ]; then
+            git -c user.name=ci -c user.email=ci@noreply.invalid tag -a "$tag" -m "$tag" "$head"
+            git push origin "refs/tags/$tag"   # no --force: a tag that appears meanwhile makes the push fail
+          elif [ "$remote_commit" = "$head" ]; then
+            echo "Tag $tag already on this commit: nothing to do"
+          else
+            echo "::error::Tag $tag already exists on $remote_commit, not on $head (concurrent run)"
+            exit 1
+          fi

@@ -571,16 +571,26 @@ pinned in `.github/workflows/ci.yml`.
 - On Windows, `arm-none-eabi-g++` is a native executable: give it
   `D:/...` paths, not the `/d/...` of Git Bash.
 
-## Releases
+## Versions and releases
 
-Tag a commit with a SemVer tag and push it; the release workflow
-publishes self-contained `win-x64`, `linux-x64`, and `osx-arm64`
-binaries and the .NET tool package to a GitHub Release.
+The version is computed by [GitVersion](https://gitversion.net) 7, pinned
+in `.config/dotnet-tools.json`, with its default settings; `GitVersion.yml`
+only sets the starting version. It is never written by hand. To see it:
 
 ```sh
-git tag v1.0.0
-git push origin v1.0.0
+dotnet tool restore
+dotnet gitversion --telemetry-opt-out --output json --show-variable SemVer
 ```
+
+The ci workflow passes it to the build (`Version`, `FileVersion`,
+`InformationalVersion`) and checks it in the executable and in the
+package. On `main`, once every job has succeeded, it pushes the tag
+`v<major>.<minor>.<patch>` on the commit built; on any other branch the
+version is computed and nothing is tagged.
+
+A SemVer tag starts the release workflow, which publishes self-contained
+`win-x64`, `linux-x64`, and `osx-arm64` binaries and the .NET tool
+package to a GitHub Release.
 
 The same workflow pushes the tool package to nuget.org, in a job of its
 own that only waits for the package: the tool is one platform-independent
@@ -599,7 +609,7 @@ recognises. It takes two things, once:
 A version pushed to nuget.org cannot be replaced nor removed, only
 unlisted.
 
-Untagged local builds carry the version `0.0.0-dev`.
+A local build that is given no version carries `0.0.0-dev`.
 
 ## License
 

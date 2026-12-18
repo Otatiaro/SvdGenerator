@@ -1,0 +1,5 @@
+# GitVersion 7 with its defaults: no workflow, mode or branch rule.
+# Only setting: the starting version, above the highest version already shipped (v1.0.0).
+# The version is computed, never written by hand; on main the ci workflow tags v<MajorMinorPatch>.
+calculation:
+  next-version: 1.0.1
