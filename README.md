@@ -541,21 +541,17 @@ API by example.
 ### Checking a change
 
 ```sh
-dotnet build SvdGenerator.sln -c Release      # no warning: TreatWarningsAsErrors
-dotnet format SvdGenerator.sln --verify-no-changes
-dotnet test SvdGenerator.sln                  # the generator, on small SVD documents
-tests/cpp/run.sh                              # the generated C++, on tests/cpp/fixture.svd
+pwsh ./check.ps1           # everything below, as the CI runs it
+pwsh ./check.ps1 dotnet    # the generator: build, format, tests on small SVD documents
+pwsh ./check.ps1 cpp       # the generated C++, on tests/cpp/fixture.svd
 ```
 
 `tests/cpp/run.sh` generates the headers of a fixture device, compiles
 `semantics.cpp` (static_asserts stating what the headers promise) and
 checks that every case of `must_not_compile.cpp` is rejected. It takes
-the compiler from `CXX`. Without a host compiler (Windows), use the ARM
-one:
-
-```sh
-CXX=arm-none-eabi-g++ CXXFLAGS="-mcpu=cortex-m33 -mthumb" bash tests/cpp/run.sh
-```
+the compiler from `CXX`. Without a host compiler (Windows), set
+`ARM_GCC_ROOT` to the folder of an Arm GNU toolchain: `check.ps1` then
+compiles with it for a Cortex-M33.
 
 A change of the emitter is also worth running on real SVD files, compiling
 every header as the `smoke` job of the CI does; the files it uses are
@@ -571,20 +567,52 @@ pinned in `.github/workflows/ci.yml`.
 - On Windows, `arm-none-eabi-g++` is a native executable: give it
   `D:/...` paths, not the `/d/...` of Git Bash.
 
-## Releases
+## Versions and releases
 
-Tag a commit with a SemVer tag and push it; the release workflow
-publishes self-contained `win-x64`, `linux-x64`, and `osx-arm64`
-binaries and the .NET tool package to a GitHub Release.
+The version is computed by [GitVersion](https://gitversion.net) 7, pinned
+in `.config/dotnet-tools.json`, with its default settings; `GitVersion.yml`
+only sets the starting version. It is never written by hand. To see it:
 
 ```sh
-git tag v1.0.0
-git push origin v1.0.0
+dotnet tool restore
+dotnet gitversion --telemetry-opt-out --output json --show-variable SemVer
 ```
 
-The same workflow pushes the tool package to nuget.org, in a job of its
-own that only waits for the package: the tool is one platform-independent
-package and has nothing to wait for from the binaries. It publishes by
+The ci workflow passes it to the build (`Version`, `FileVersion`,
+`InformationalVersion`) and checks it in the executable and in the
+package. On `main`, once every job has succeeded, it pushes the tag
+`v<major>.<minor>.<patch>` on the commit built and starts the release
+workflow on that tag; on any other branch the version is computed and
+nothing is tagged.
+
+**A merge to `main` is a release, published to nuget.org, when it changes
+the tool shipped**: a `.cs` file outside `tests/`, `SvdGenerator.csproj`,
+`SvdGenerator.sln`, `Support/` (embedded in the executable), the `.xsd`,
+`.config/` (the GitVersion pin) or `GitVersion.yml`. A Dependabot update
+of a package of `SvdGenerator.csproj` is therefore released. A merge that
+changes nothing else (workflows, `tests/` including their packages,
+README, examples, Dependabot updates of GitHub Actions) starts no ci run
+on `main`: no tag, no release. Such a change ships with the next merge
+that changes the tool; this goes for a fix of `release.yml`, and for the
+README, which the package carries. Every pull request is checked,
+whatever it changes.
+
+The release workflow, run on a SemVer tag, publishes self-contained
+`win-x64`, `linux-x64`, and `osx-arm64` binaries and the .NET tool
+package to a GitHub Release. A tag pushed by the ci workflow starts no
+workflow by itself (GitHub does not start workflows from `GITHUB_TOKEN`
+events), so the ci workflow starts it with a `workflow_dispatch` on the
+tag; a SemVer tag pushed by hand starts it directly. Run again on the
+same commit, the ci workflow starts the release again if no run of it
+succeeded for that tag and none is running.
+
+The release workflow takes the version from the tag and checks it, before
+publishing anything, in every executable (`--version`; on Windows also
+FileVersion and ProductVersion) and in the package (its version, and the
+installed tool's `--version`).
+
+Once the GitHub Release is made, the same workflow pushes the tool
+package to nuget.org. It publishes by
 [trusted publishing](https://learn.microsoft.com/nuget/nuget-org/trusted-publishing):
 no API key is stored, nuget.org gives one that lives an hour to a run it
 recognises. It takes two things, once:
@@ -599,7 +627,7 @@ recognises. It takes two things, once:
 A version pushed to nuget.org cannot be replaced nor removed, only
 unlisted.
 
-Untagged local builds carry the version `0.0.0-dev`.
+A local build that is given no version carries `0.0.0-dev`.
 
 ## License
 
