@@ -1,13 +1,90 @@
 name: ci
 
 on:
+  # A push to main runs (and so tags and releases) only when it changes the
+  # tool shipped: its code, its project, the files it embeds, its version.
+  # Workflows, tests, README and examples alone start nothing on main; they
+  # ship with the next merge that changes the tool. Every pull request is
+  # checked, whatever it changes.
   push:
     branches: [main]
+    paths:
+      - '**/*.cs'
+      - '!tests/**'
+      - 'SvdGenerator.csproj'
+      - 'SvdGenerator.sln'
+      - 'Support/**'          # embedded in the executable
+      - '*.xsd'
+      - '.config/**'          # GitVersion pin
+      - 'GitVersion.yml'
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: '1'   # GitVersion telemetry off (with --telemetry-opt-out on every call)
+
 jobs:
-  build:
+  # The version, computed by GitVersion (pinned in .config/dotnet-tools.json,
+  # started by GitVersion.yml). On main the commit is tagged v<MajorMinorPatch>
+  # locally first, so the version is the stable one; the tag job pushes that
+  # tag once every other job has succeeded. Elsewhere: computed, no tag.
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      semver: ${{ steps.gv.outputs.semver }}
+      majorMinorPatch: ${{ steps.gv.outputs.majorMinorPatch }}
+      informationalVersion: ${{ steps.gv.outputs.informationalVersion }}
+      props: ${{ steps.gv.outputs.props }}   # the MSBuild version properties, written once
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # GitVersion reads the history and the tags
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Version = GitVersion (local tag on main)
+        id: gv
+        run: |
+          set -euo pipefail
+          dotnet tool restore
+          gv() { dotnet gitversion --telemetry-opt-out --output json --show-variable "$1"; }
+          if [ "${GITHUB_EVENT_NAME}" = push ] && [ "${GITHUB_REF}" = refs/heads/main ]; then
+            tag="v$(gv MajorMinorPatch)"
+            head="$(git rev-parse HEAD)"
+            local_commit="$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)"
+            remote_commit="$(git ls-remote origin "refs/tags/$tag^{}" "refs/tags/$tag" | cut -f1 | tail -n 1)"
+            for other in "$local_commit" "$remote_commit"; do
+              if [ -n "$other" ] && [ "$other" != "$head" ]; then
+                echo "::error::Tag $tag already exists on $other, not on $head"
+                exit 1
+              fi
+            done
+            if [ -z "$local_commit" ]; then
+              git -c user.name=ci -c user.email=ci@noreply.invalid tag -a "$tag" -m "$tag" "$head"
+            fi
+          fi
+          semver="$(gv SemVer)"
+          mmp="$(gv MajorMinorPatch)"
+          info="$(gv InformationalVersion)"
+          {
+            echo "semver=$semver"
+            echo "majorMinorPatch=$mmp"
+            echo "informationalVersion=$info"
+            echo "props=-p:Version=$semver -p:FileVersion=$mmp.0 -p:InformationalVersion=$info -p:IncludeSourceRevisionInInformationalVersion=false"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      SEMVER: ${{ needs.version.outputs.semver }}
+      MMP: ${{ needs.version.outputs.majorMinorPatch }}
+      INFO: ${{ needs.version.outputs.informationalVersion }}
+      VERSION_PROPS: ${{ needs.version.outputs.props }}
     steps:
       - uses: actions/checkout@v7
 
@@ -19,13 +96,28 @@ jobs:
         run: dotnet restore SvdGenerator.sln
 
       - name: Build
-        run: dotnet build SvdGenerator.sln -c Release --no-restore
+        run: dotnet build SvdGenerator.sln -c Release --no-restore $VERSION_PROPS
 
       - name: Format check
         run: dotnet format SvdGenerator.sln --verify-no-changes --no-restore
 
       - name: Unit tests
         run: dotnet test SvdGenerator.sln -c Release --no-build
+
+      - name: The executable and the package carry the GitVersion version
+        run: |
+          set -euo pipefail
+          dotnet publish SvdGenerator.csproj -c Release $VERSION_PROPS -o version_out
+          test "$(version_out/SvdGenerator --version)" = "SvdGenerator $INFO"
+          pwsh -NoProfile -Command '
+            $v = [Diagnostics.FileVersionInfo]::GetVersionInfo("version_out/SvdGenerator.dll")
+            "FileVersion $($v.FileVersion), ProductVersion $($v.ProductVersion)"
+            if ($v.FileVersion -ne "$env:MMP.0" -or $v.ProductVersion -ne $env:INFO) { exit 1 }'
+          dotnet pack SvdGenerator.csproj -c Release $VERSION_PROPS -o version_pkg
+          nupkg="version_pkg/SvdGenerator.$SEMVER.nupkg"
+          test -f "$nupkg"
+          unzip -p "$nupkg" SvdGenerator.nuspec | grep -F "<version>$SEMVER</version>"
+          echo "Version $SEMVER ($INFO) read in the executable and in $nupkg"
 
   cpp:
     name: C++ tests on the fixture
@@ -152,3 +244,55 @@ jobs:
             echo "::endgroup::"
           done
           exit "$fail"
+
+  # On main only, once every job has succeeded: push the tag v<MajorMinorPatch>
+  # on the commit built, then start the release workflow on that tag. A tag
+  # pushed with GITHUB_TOKEN starts no workflow by itself; a workflow_dispatch
+  # does. The release then runs from release.yml on the tag ref, as when a tag
+  # is pushed by hand. The only job allowed to write to the repository.
+  # Run again on the same commit (after a failed or cancelled release), it
+  # starts the release again unless one succeeded or is still running.
+  tag:
+    needs: [version, build, cpp, cmake, smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # push the tag
+      actions: write    # start release.yml on the tag
+    env:
+      SEMVER: ${{ needs.version.outputs.semver }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Push tag v<version> and start the release
+        run: |
+          set -euo pipefail
+          tag="v$SEMVER"
+          head="$(git rev-parse HEAD)"
+          remote_commit="$(git ls-remote origin "refs/tags/$tag^{}" "refs/tags/$tag" | cut -f1 | tail -n 1)"
+          if [ -z "$remote_commit" ]; then
+            git -c user.name=ci -c user.email=ci@noreply.invalid tag -a "$tag" -m "$tag" "$head"
+            git push origin "refs/tags/$tag"   # no --force: a tag that appears meanwhile makes the push fail
+          elif [ "$remote_commit" != "$head" ]; then
+            echo "::error::Tag $tag already exists on $remote_commit, not on $head (concurrent run)"
+            exit 1
+          else
+            # Tag already on this commit: a run of this job again. The runs
+            # of release.yml for this tag and this commit say what is left.
+            runs="$(gh run list --workflow release.yml --branch "$tag" --commit "$head" \
+                      --json status,conclusion,url)"
+            succeeded="$(jq -r '[.[] | select(.conclusion == "success")][0].url // empty' <<<"$runs")"
+            running="$(jq -r '[.[] | select(.status != "completed")][0].url // empty' <<<"$runs")"
+            if [ -n "$succeeded" ]; then
+              echo "Tag $tag already on this commit and released by $succeeded: nothing to do"
+              exit 0
+            fi
+            if [ -n "$running" ]; then
+              echo "Tag $tag already on this commit and its release is running ($running): nothing started"
+              exit 0
+            fi
+            echo "Tag $tag already on this commit, no successful release for it: starting it again"
+          fi
+          gh workflow run release.yml --ref "$tag"
+          echo "Release of $tag started: workflow release.yml on ref $tag"
