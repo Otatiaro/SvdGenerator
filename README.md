@@ -541,21 +541,17 @@ API by example.
 ### Checking a change
 
 ```sh
-dotnet build SvdGenerator.sln -c Release      # no warning: TreatWarningsAsErrors
-dotnet format SvdGenerator.sln --verify-no-changes
-dotnet test SvdGenerator.sln                  # the generator, on small SVD documents
-tests/cpp/run.sh                              # the generated C++, on tests/cpp/fixture.svd
+pwsh ./check.ps1           # everything below, as the CI runs it
+pwsh ./check.ps1 dotnet    # the generator: build, format, tests on small SVD documents
+pwsh ./check.ps1 cpp       # the generated C++, on tests/cpp/fixture.svd
 ```
 
 `tests/cpp/run.sh` generates the headers of a fixture device, compiles
 `semantics.cpp` (static_asserts stating what the headers promise) and
 checks that every case of `must_not_compile.cpp` is rejected. It takes
-the compiler from `CXX`. Without a host compiler (Windows), use the ARM
-one:
-
-```sh
-CXX=arm-none-eabi-g++ CXXFLAGS="-mcpu=cortex-m33 -mthumb" bash tests/cpp/run.sh
-```
+the compiler from `CXX`. Without a host compiler (Windows), set
+`ARM_GCC_ROOT` to the folder of an Arm GNU toolchain: `check.ps1` then
+compiles with it for a Cortex-M33.
 
 A change of the emitter is also worth running on real SVD files, compiling
 every header as the `smoke` job of the CI does; the files it uses are

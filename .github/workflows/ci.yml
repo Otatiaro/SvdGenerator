@@ -92,17 +92,9 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Restore
-        run: dotnet restore SvdGenerator.sln
+      - name: Build, format and unit tests
+        run: pwsh ./check.ps1 dotnet
 
-      - name: Build
-        run: dotnet build SvdGenerator.sln -c Release --no-restore $VERSION_PROPS
-
-      - name: Format check
-        run: dotnet format SvdGenerator.sln --verify-no-changes --no-restore
-
-      - name: Unit tests
-        run: dotnet test SvdGenerator.sln -c Release --no-build
 
       - name: The executable and the package carry the GitVersion version
         run: |
@@ -129,11 +121,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Build SvdGenerator
-        run: dotnet build SvdGenerator.csproj -c Release
-
       - name: Generate the fixture, compile what must compile, reject what must not
-        run: tests/cpp/run.sh dotnet run --project SvdGenerator.csproj -c Release --no-build --no-launch-profile --
+        run: pwsh ./check.ps1 cpp
 
   cmake:
     name: CMake example, headers generated during the build
